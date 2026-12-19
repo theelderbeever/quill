@@ -3,13 +3,14 @@ use std::{future::Future, pin::Pin};
 use quill_core::{
     error::{Error, Result},
     metadata::{CatalogRef, IndexMetadata, SchemaRef, TableMetadata, TableRef},
-    query::{QueryExecution, QueryRequest},
+    query::{ParameterSpec, QueryExecution, QueryRequest},
 };
 
 /// A borrowed, sendable future usable through dynamic dispatch.
 pub type PoolFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// Parameter support currently implemented by a driver.
+/// Binding styles a driver accepts. Shapes parameter input; Quill never
+/// checks bindings against a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub named_parameters: bool,
@@ -29,7 +30,7 @@ pub struct Capabilities {
 /// }
 /// ```
 pub trait ConnectionPool: Send + Sync {
-    /// Report implemented parameter support independently for each binding style.
+    /// Binding styles this driver accepts, independently for each style.
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             named_parameters: false,
@@ -44,11 +45,14 @@ pub trait ConnectionPool: Send + Sync {
     /// after that point are reported through the event stream.
     ///
     /// ```no_run
-    /// use quill_core::{error::Result, query::{QueryRequest, ParameterValue}};
+    /// use quill_core::{error::Result, query::{QueryRequest, ParameterInput}};
     /// use quill_providers::ConnectionPool;
     /// async fn execute(pool: &dyn ConnectionPool) -> Result<()> {
     ///     let mut request = QueryRequest::new("SELECT $1");
-    ///     request.bindings.positional.push(ParameterValue::Int64(42));
+    ///     request
+    ///         .bindings
+    ///         .positional
+    ///         .push(ParameterInput::new(Some("int8"), Some("42")));
     ///     let execution = pool.execute(request).await?;
     ///     let snapshot = execution.control.snapshot();
     ///     Ok(())
@@ -56,6 +60,22 @@ pub trait ConnectionPool: Send + Sync {
     /// ```
     fn execute(&self, _request: QueryRequest) -> PoolFuture<'_, QueryExecution> {
         Box::pin(async { Err(Error::UnsupportedOperation("execute query")) })
+    }
+
+    /// Describe the parameters `sql` declares, to pre-fill input only.
+    /// Execution never calls this. An error, e.g. for a multi-statement
+    /// script, is feedback for the user, not a reason to refuse execution.
+    ///
+    /// ```no_run
+    /// use quill_core::query::ParameterKey;
+    /// async fn describe(pool: &dyn quill_providers::ConnectionPool) {
+    ///     if let Ok(specs) = pool.describe_parameters("SELECT $1::int8").await {
+    ///         assert_eq!(specs[0].key, ParameterKey::nth(0));
+    ///     }
+    /// }
+    /// ```
+    fn describe_parameters<'a>(&'a self, _sql: &'a str) -> PoolFuture<'a, Vec<ParameterSpec>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Retrieve server measurements for this execution only.

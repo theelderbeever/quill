@@ -2,7 +2,7 @@
 #[path = "support/execution.rs"]
 mod execution;
 
-use execution::{TestResult, failures, rows, tls};
+use execution::{TestResult, bound, driver_error, failures, outcome, param, rows, tls};
 use futures::StreamExt;
 use quill_core::query::*;
 use quill_providers::{Connect, ConnectionPool, cassandra::*};
@@ -44,6 +44,34 @@ async fn cassandra_execution() -> TestResult {
         rows(&pool, QueryRequest::new(select), 1).await?;
         let empty = "SELECT value FROM quill_execution_test.items WHERE id = 2";
         rows(&pool, QueryRequest::new(empty), 0).await?;
+        let range = "SELECT value FROM quill_execution_test.items \
+                     WHERE id > ? AND id < ? ALLOW FILTERING";
+        let specs = pool.describe_parameters(range).await?;
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[1].key, ParameterKey::nth(1));
+        assert_eq!(specs[1].label.as_deref(), Some("id"));
+        assert_eq!(specs[1].native_type.as_deref(), Some("bigint"));
+        let window = vec![param("bigint", Some("0")), param("bigint", Some("2"))];
+        rows(&pool, bound(range, window), 1).await?;
+        let mut named =
+            QueryRequest::new("SELECT value FROM quill_execution_test.items WHERE id = :id");
+        named
+            .bindings
+            .named
+            .insert("id".into(), param("bigint", Some("1")));
+        rows(&pool, named, 1).await?;
+        let by_id = "SELECT value FROM quill_execution_test.items WHERE id = ?";
+        driver_error(outcome(&pool, bound(range, vec![param("bigint", Some("0"))])).await)?;
+        driver_error(
+            outcome(
+                &pool,
+                bound(
+                    by_id,
+                    vec![param("bigint", Some("1")), param("bigint", Some("2"))],
+                ),
+            )
+            .await,
+        )?;
         failures(
             &pool,
             "SELECT missing FROM quill_execution_test.items",

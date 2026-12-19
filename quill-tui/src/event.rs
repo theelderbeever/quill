@@ -12,7 +12,7 @@ use tokio::{
 
 use crate::{
     connection::ConnectionId,
-    task::{RunMsg, catalog::CatalogMsg, watch::QueriesChanged},
+    task::{RunMsg, catalog::CatalogMsg, params::ParamsMsg, watch::QueriesChanged},
 };
 
 /// An update from a background task.
@@ -24,6 +24,7 @@ pub enum Msg {
     Run(RunMsg),
     Catalog(CatalogMsg),
     Queries(QueriesChanged),
+    Params(ParamsMsg),
 }
 
 pub enum Event {

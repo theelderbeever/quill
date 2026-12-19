@@ -12,7 +12,7 @@ use quill_core::{
         CatalogRef, ColumnMetadata, IndexKey, IndexKeySource, IndexMetadata, IndexOrdering,
         SchemaRef, TableMetadata, TableRef,
     },
-    query::{ParameterValue, QueryExecution, QueryId, QueryRequest},
+    query::{ParameterSpec, QueryExecution, QueryId, QueryRequest},
     value::{Column, Row, Value},
 };
 use secrecy::ExposeSecret;
@@ -27,6 +27,7 @@ use sqlx::{
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
     execution::{self, Emitter},
+    param::{self, Param},
     sql::{self, RowDecoder, query_error},
 };
 
@@ -192,24 +193,30 @@ impl RowDecoder<MySql> for MysqlDecoder {
     }
 }
 
+/// Bind `param` typed when its native type is a known numeric, binary or
+/// temporal kind; anything else binds as text and the server coerces it.
 fn bind(
     query: Query<'static, MySql, MySqlArguments>,
-    value: ParameterValue,
-) -> Query<'static, MySql, MySqlArguments> {
-    match value {
-        ParameterValue::Null => query.bind(Option::<String>::None),
-        ParameterValue::Boolean(v) => query.bind(v),
-        ParameterValue::Int64(v) => query.bind(v),
-        ParameterValue::UInt64(v) => query.bind(v),
-        ParameterValue::Float64(v) => query.bind(v),
-        ParameterValue::Text(v) => query.bind(v),
-        ParameterValue::Binary(v) => query.bind(v),
-        ParameterValue::Date(v) => query.bind(v),
-        ParameterValue::Time(v) => query.bind(v),
-        ParameterValue::Timestamp(v) => query.bind(v),
-        ParameterValue::TimestampWithTimezone(v) => query.bind(v.naive_utc()),
-        ParameterValue::Uuid(v) => query.bind(v.to_string()),
-    }
+    param: &Param<'_>,
+) -> Result<Query<'static, MySql, MySqlArguments>> {
+    let ty = param.native_type().map(param::base_type);
+    Ok(match ty.as_deref().unwrap_or("text") {
+        "bool" | "boolean" => query.bind(param.map(param::boolean)?),
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+            query.bind(param.parse::<i64>()?)
+        }
+        "tinyint unsigned" | "smallint unsigned" | "mediumint unsigned" | "int unsigned"
+        | "integer unsigned" | "bigint unsigned" => query.bind(param.parse::<u64>()?),
+        "float" | "double" | "real" => query.bind(param.parse::<f64>()?),
+        "decimal" | "numeric" => query.bind(param.map(param::decimal)?),
+        "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" => {
+            query.bind(param.map(param::hex)?)
+        }
+        "date" => query.bind(param.map(param::date)?),
+        "time" => query.bind(param.map(param::time)?),
+        "datetime" | "timestamp" => query.bind(param.map(param::timestamp)?),
+        _ => query.bind(param.owned()),
+    })
 }
 
 impl MysqlConnectionPool {
@@ -238,11 +245,8 @@ impl MysqlConnectionPool {
             let mut decoder = MysqlDecoder::default();
             let rowless = {
                 let stream = if bound {
-                    let query = request
-                        .bindings
-                        .positional
-                        .into_iter()
-                        .fold(sqlx::query(sql.clone()), bind);
+                    let query = Param::positional(&request.bindings.positional)
+                        .try_fold(sqlx::query(sql.clone()), |q, p| bind(q, &p))?;
                     (&mut *conn).fetch_many(query)
                 } else {
                     (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone()))
@@ -287,6 +291,21 @@ impl ConnectionPool for MysqlConnectionPool {
 
     fn execute(&self, request: QueryRequest) -> PoolFuture<'_, QueryExecution> {
         Box::pin(async move { Ok(self.start(request)) })
+    }
+
+    /// MySQL reports only how many `?` a statement has.
+    fn describe_parameters<'a>(&'a self, sql: &'a str) -> PoolFuture<'a, Vec<ParameterSpec>> {
+        Box::pin(async move {
+            let sql = AssertSqlSafe(sql.to_owned()).into_sql_str();
+            let statement = (&self.inner).prepare(sql).await.map_err(query_error)?;
+            Ok(sql::untyped(statement.parameters().map_or(
+                0,
+                |p| match p {
+                    sqlx::Either::Left(types) => types.len(),
+                    sqlx::Either::Right(count) => count,
+                },
+            )))
+        })
     }
 
     fn list_catalogs(&self) -> PoolFuture<'_, Vec<CatalogRef>> {

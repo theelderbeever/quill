@@ -39,47 +39,112 @@ impl fmt::Display for QueryId {
     }
 }
 
-/// A value passed to the driver's native binding API.
+/// One parameter as the user entered it: a native type name and text.
+/// Providers convert it with the type handling they already use for decoding.
 ///
-/// Values are deliberately not serializable or printable: bindings may contain
-/// credentials or other sensitive query data.
-pub enum ParameterValue {
-    Null,
-    Boolean(bool),
-    Int64(i64),
-    UInt64(u64),
-    Float64(f64),
-    Text(String),
-    Binary(Vec<u8>),
-    Date(chrono::NaiveDate),
-    Time(chrono::NaiveTime),
-    Timestamp(chrono::NaiveDateTime),
-    TimestampWithTimezone(chrono::DateTime<chrono::FixedOffset>),
-    Uuid(Uuid),
+/// ```
+/// use quill_core::query::ParameterInput;
+/// let id = ParameterInput::new(Some("int8"), Some("42"));
+/// assert_eq!(id.native_type.as_deref(), Some("int8"));
+/// assert!(ParameterInput::null(None).text.is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterInput {
+    /// Native type name, e.g. `int8`, `Nullable(DateTime64(3))`, `timeuuid`.
+    /// `None` binds as text, or as the driver's untyped default.
+    pub native_type: Option<String>,
+    /// `None` binds NULL.
+    pub text: Option<String>,
 }
 
-/// Both binding styles may coexist. Positional values use native driver order;
-/// names are passed unchanged to the native client, without placeholder parsing.
-/// Empty bindings represent a parameterless query.
-#[derive(Default)]
+impl ParameterInput {
+    /// A blank type name means no type.
+    pub fn new(native_type: Option<&str>, text: Option<&str>) -> Self {
+        Self {
+            native_type: native_type
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
+            text: text.map(str::to_owned),
+        }
+    }
+
+    pub fn null(native_type: Option<&str>) -> Self {
+        Self::new(native_type, None)
+    }
+
+    pub fn native_type(&self) -> Option<&str> {
+        self.native_type.as_deref()
+    }
+}
+
+/// Both binding styles may coexist. Positional values bind in order, all of
+/// them; names are passed unchanged to the native client, without placeholder
+/// parsing. Quill never checks either against the statement. Empty bindings
+/// represent a parameterless query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bindings {
-    pub positional: Vec<ParameterValue>,
-    pub named: std::collections::BTreeMap<String, ParameterValue>,
+    pub positional: Vec<ParameterInput>,
+    pub named: std::collections::BTreeMap<String, ParameterInput>,
 }
 
 impl Bindings {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.positional.is_empty() && self.named.is_empty()
+    }
+}
+
+/// Where a parameter binds: a 1-based position (`$1`, `?1`) or a name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterKey {
+    Position(std::num::NonZeroUsize),
+    Name(String),
+}
+
+impl ParameterKey {
+    /// The key of the zero-based `index`th positional value.
+    ///
+    /// ```
+    /// use quill_core::query::ParameterKey;
+    /// assert_eq!(ParameterKey::nth(0).to_string(), "#1");
+    /// ```
+    pub fn nth(index: usize) -> Self {
+        Self::Position(std::num::NonZeroUsize::MIN.saturating_add(index))
+    }
+}
+
+impl fmt::Display for ParameterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Position(n) => write!(f, "#{n}"),
+            Self::Name(name) => write!(f, ":{name}"),
+        }
+    }
+}
+
+/// A parameter the server described, used only to pre-fill input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterSpec {
+    pub key: ParameterKey,
+    pub native_type: Option<String>,
+    /// Display hint only, e.g. the column a Cassandra `?` binds to.
+    pub label: Option<String>,
 }
 
 /// Owned query input so driver tasks can retain it without cloning.
 ///
 /// ```
-/// use quill_core::query::{QueryRequest, ParameterValue};
+/// use quill_core::query::{QueryRequest, ParameterInput};
 /// let mut request = QueryRequest::new("SELECT ? + :offset");
-/// request.bindings.positional.push(ParameterValue::Int64(1));
-/// request.bindings.named.insert("offset".into(), ParameterValue::Int64(2));
+/// request.bindings.positional.push(ParameterInput::new(Some("int8"), Some("1")));
+/// request
+///     .bindings
+///     .named
+///     .insert("offset".into(), ParameterInput::new(Some("int8"), Some("2")));
 /// assert_eq!(request.bindings.positional.len(), 1);
 /// assert_eq!(request.bindings.named.len(), 1);
 /// ```

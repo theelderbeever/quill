@@ -40,7 +40,10 @@ async fn sqlite_bindings_scripts_and_empty_columns() -> TestResult {
     .await?;
     assert!(pool.capabilities().positional_parameters);
     let mut request = QueryRequest::new("SELECT ? AS bound");
-    request.bindings.positional.push(ParameterValue::Int64(42));
+    request
+        .bindings
+        .positional
+        .push(ParameterInput::new(Some("integer"), Some("42")));
     rows(&pool, request, 1).await?;
     let empty =
         execution::single(&pool, "SELECT CAST(NULL AS INTEGER) AS value WHERE false").await?;
@@ -65,5 +68,72 @@ async fn sqlite_bindings_scripts_and_empty_columns() -> TestResult {
         ]
     );
     assert_eq!(sets[2].rows[1][1], Value::Null);
+    Ok(())
+}
+
+async fn memory() -> Result<SqliteConnectionPool, quill_core::error::Error> {
+    SqliteConnectionPool::connect(&SqliteSettings {
+        path: ":memory:".into(),
+        databases: Vec::new(),
+        busy_timeout_ms: 5000,
+        params: Default::default(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_binds_by_affinity_from_text() -> TestResult {
+    use execution::{bound, param};
+    use quill_core::value::Value;
+    let pool = memory().await?;
+    let request = bound(
+        "SELECT typeof(?), typeof(?), typeof(?), ?, typeof(?), ?",
+        vec![
+            param("INTEGER", Some("42")),
+            param("real", Some("1.5")),
+            param("blob", Some(r"\xff00")),
+            param("boolean", Some("true")),
+            ParameterInput::new(None, Some("2026-01-02")),
+            param("bigint", None),
+        ],
+    );
+    let set = execution::collect(&pool, request).await?;
+    assert_eq!(
+        set[0].rows[0].to_vec(),
+        [
+            Value::Text("integer".into()),
+            Value::Text("real".into()),
+            Value::Text("blob".into()),
+            Value::Int(1),
+            Value::Text("text".into()),
+            Value::Null,
+        ]
+    );
+    let invalid = execution::outcome(&pool, bound("SELECT ?", vec![param("int", Some("x"))]));
+    assert!(matches!(
+        invalid.await,
+        Err(quill_core::error::Error::Parameter { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_describes_counts_and_reports_mismatches() -> TestResult {
+    use execution::{bound, outcome, param};
+    use quill_providers::ConnectionPool;
+    let pool = memory().await?;
+    let specs = pool.describe_parameters("SELECT ?, :name, ?3").await?;
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[2].key, ParameterKey::nth(2));
+    assert!(specs.iter().all(|s| s.native_type.is_none()));
+    // sqlx prepares SQLite scripts without complaint, so closing the
+    // parameter window gives no early warning for them.
+    assert!(pool.describe_parameters("SELECT 1; SELECT 2").await.is_ok());
+    let one = || param("int", Some("1"));
+    // Recorded driver behavior: SQLite leaves unbound parameters NULL, sqlx
+    // ignores surplus values, and bound scripts run.
+    outcome(&pool, bound("SELECT ?, ?", vec![one()])).await?;
+    outcome(&pool, bound("SELECT ?", vec![one(), one()])).await?;
+    outcome(&pool, bound("SELECT ?; SELECT ?", vec![one(), one()])).await?;
     Ok(())
 }

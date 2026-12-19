@@ -168,3 +168,37 @@ pub async fn failures(pool: &dyn ConnectionPool, invalid: &str, streaming: &str)
     assert_eq!(control.snapshot(), snapshot);
     Ok(())
 }
+
+/// A parameter typed `native_type` with `text`; `None` text is NULL.
+pub fn param(native_type: &str, text: Option<&str>) -> ParameterInput {
+    ParameterInput::new(Some(native_type), text)
+}
+
+/// `sql` with `positional` bound in order.
+pub fn bound(sql: &str, positional: Vec<ParameterInput>) -> QueryRequest {
+    let mut request = QueryRequest::new(sql);
+    request.bindings.positional = positional;
+    request
+}
+
+/// The first error `request` ends with, if any.
+pub async fn outcome(
+    pool: &dyn ConnectionPool,
+    request: QueryRequest,
+) -> Result<(), quill_core::error::Error> {
+    let mut execution = pool.execute(request).await?;
+    while let Some(event) = execution.events.next().await {
+        event?;
+    }
+    Ok(())
+}
+
+/// A count mismatch is the driver's or database's to report: never a
+/// Quill conversion or capability error.
+pub fn driver_error(result: Result<(), quill_core::error::Error>) -> TestResult {
+    use quill_core::error::Error;
+    match result {
+        Err(Error::QueryExecution(_)) => Ok(()),
+        other => Err(format!("expected the driver's error, got {other:?}").into()),
+    }
+}

@@ -1,4 +1,5 @@
 //! Native ClickHouse over HTTP. Results arrive as server-formatted text.
+mod params;
 mod query_log;
 mod settings;
 mod tsv;
@@ -11,13 +12,14 @@ use quill_core::{
         CatalogRef, ColumnMetadata, IndexKey, IndexKeySource, IndexMetadata, SchemaRef,
         TableMetadata, TableRef,
     },
-    query::{ParameterValue, QueryExecution, QueryId, QueryRequest, ServerMetrics},
+    query::{ParameterSpec, QueryExecution, QueryId, QueryRequest, ServerMetrics},
 };
 use secrecy::ExposeSecret;
 
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
     execution::{self, Emitter},
+    param::Param,
 };
 use query_log::QueryLog;
 
@@ -152,35 +154,6 @@ impl crate::Connect for ClickhouseConnectionPool {
     }
 }
 
-fn bind(
-    query: clickhouse::query::Query,
-    name: Option<&str>,
-    value: ParameterValue,
-) -> clickhouse::query::Query {
-    macro_rules! bind {
-        ($value:expr) => {
-            match name {
-                Some(name) => query.param(name, $value),
-                None => query.bind($value),
-            }
-        };
-    }
-    match value {
-        ParameterValue::Null => bind!(Option::<String>::None),
-        ParameterValue::Boolean(v) => bind!(v),
-        ParameterValue::Int64(v) => bind!(v),
-        ParameterValue::UInt64(v) => bind!(v),
-        ParameterValue::Float64(v) => bind!(v),
-        ParameterValue::Text(v) => bind!(v),
-        ParameterValue::Binary(v) => bind!(String::from_utf8_lossy(&v).into_owned()),
-        ParameterValue::Date(v) => bind!(v.to_string()),
-        ParameterValue::Time(v) => bind!(v.to_string()),
-        ParameterValue::Timestamp(v) => bind!(v.to_string()),
-        ParameterValue::TimestampWithTimezone(v) => bind!(v.to_rfc3339()),
-        ParameterValue::Uuid(v) => bind!(v.to_string()),
-    }
-}
-
 impl ClickhouseConnectionPool {
     /// One statement per request; `?` placeholders are bound client-side only
     /// when positional values are given, so literal `?` survives otherwise.
@@ -194,11 +167,12 @@ impl ClickhouseConnectionPool {
             } else {
                 client.query(&request.sql)
             };
-            for value in request.bindings.positional {
-                query = bind(query, None, value);
+            for param in Param::positional(&request.bindings.positional) {
+                query = params::bind(query, &param)?;
             }
-            for (name, value) in request.bindings.named {
-                query = bind(query, Some(&name), value);
+            // Server-side `{name:Type}`: the server parses the text as `Type`.
+            for (name, input) in &request.bindings.named {
+                query = query.param(name, input.text.as_deref());
             }
             let kill = client.clone();
             let killed = query_id.clone();
@@ -258,6 +232,11 @@ impl ConnectionPool for ClickhouseConnectionPool {
 
     fn execute(&self, request: QueryRequest) -> PoolFuture<'_, QueryExecution> {
         Box::pin(async move { Ok(self.start(request)) })
+    }
+
+    /// `{name:Type}` read from the SQL; `?` is not discovered.
+    fn describe_parameters<'a>(&'a self, sql: &'a str) -> PoolFuture<'a, Vec<ParameterSpec>> {
+        Box::pin(async move { Ok(params::describe(sql)) })
     }
 
     /// Reads `system.query_log` across replicas when connecting found a usable
