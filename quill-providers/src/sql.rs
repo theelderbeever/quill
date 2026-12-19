@@ -24,6 +24,17 @@ pub(crate) type ResultStream<'a, DB> = BoxStream<
     std::result::Result<Either<<DB as Database>::QueryResult, <DB as Database>::Row>, sqlx::Error>,
 >;
 
+/// `count` positional parameters of unknown type.
+pub(crate) fn untyped(count: usize) -> Vec<quill_core::query::ParameterSpec> {
+    (0..count)
+        .map(|i| quill_core::query::ParameterSpec {
+            key: quill_core::query::ParameterKey::nth(i),
+            native_type: None,
+            label: None,
+        })
+        .collect()
+}
+
 pub(crate) fn query_error(error: sqlx::Error) -> Error {
     Error::QueryExecution(Box::new(error))
 }

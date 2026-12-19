@@ -3,6 +3,7 @@
 mod catalog;
 mod editor;
 mod layout;
+mod params;
 mod results;
 mod stats;
 mod tab;
@@ -22,7 +23,10 @@ use crate::{
     connection::ConnectionId,
     event::Msg,
     store::queries::{QueryName, QueryStore},
-    task::watch::QueryWatch,
+    task::{
+        params::{self as params_task, ParamsMsg, Purpose},
+        watch::QueryWatch,
+    },
     widget::{
         input::{InputEvent, TextInput},
         palette::Flash,
@@ -33,6 +37,7 @@ use catalog::Catalog;
 use editor::Editor;
 pub use layout::Sidebar;
 use layout::{Border, Sizes, Visibility, WorkspaceLayout};
+use params::{ParamsWindow, WindowEvent};
 use tab::{QueryTab, Tabs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +79,7 @@ enum Prompt {
     New(TextInput),
     Delete(QueryName),
     Help,
+    Params(ParamsWindow),
 }
 
 pub struct Workspace {
@@ -100,6 +106,7 @@ impl Workspace {
     pub const HINTS: &[KeyHint] = &[
         KeyHint::new("F5", "run"),
         KeyHint::new("e", "edit"),
+        KeyHint::new("p", "parameters"),
         KeyHint::new("tab", "focus"),
         KeyHint::new("[/]", "last/next query"),
         KeyHint::new("n", "new query"),
@@ -173,6 +180,7 @@ impl Workspace {
         match msg {
             Msg::Catalog(msg) => msg.connection == self.connection,
             Msg::Queries(msg) => msg.connection == self.connection,
+            Msg::Params(msg) => msg.connection == self.connection,
             Msg::Run(msg) => msg
                 .run()
                 .is_none_or(|run| self.tabs.iter().any(|t| t.owns(run))),
@@ -197,7 +205,91 @@ impl Workspace {
             Msg::Queries(_) => self
                 .refresh()
                 .unwrap_or_else(|e| Some(Flash::Error(format!("{e:#}")))),
+            Msg::Params(msg) => {
+                self.described(msg);
+                None
+            }
             Msg::Connected { .. } => None,
+        }
+    }
+
+    /// Open the parameter window for the active query, describing the
+    /// statement under the cursor to pre-fill it.
+    fn open_params(&mut self, ctx: &Context) -> KeyOutcome {
+        let pool = ctx.connections().pool(&self.connection);
+        // Until connected, offer both styles; the driver decides at run time.
+        let (positional, named) = pool.as_ref().map_or((true, true), |pool| {
+            let c = pool.capabilities();
+            (c.positional_parameters, c.named_parameters)
+        });
+        if !positional && !named {
+            let message = format!("{} takes no query parameters", self.connection);
+            return KeyOutcome::Action(Action::Report(message));
+        }
+        let tab = self.tabs.active_mut();
+        let mut window = ParamsWindow::new(tab.query().clone(), &tab.params, positional, named);
+        if let Some(pool) = pool {
+            let sql = tab.editor.sql_to_run();
+            if !sql.trim().is_empty() {
+                window.describing();
+                self.describe(pool, sql, window.id(), Purpose::Prefill, ctx);
+            }
+        }
+        self.prompt = Some(Prompt::Params(window));
+        KeyOutcome::Consumed
+    }
+
+    fn describe(
+        &self,
+        pool: std::sync::Arc<dyn quill_providers::ConnectionPool>,
+        sql: String,
+        window: u64,
+        purpose: Purpose,
+        ctx: &Context,
+    ) {
+        let (connection, messages) = (self.connection.clone(), ctx.shared.messages.clone());
+        params_task::spawn(pool, sql, connection, window, purpose, messages);
+    }
+
+    /// Save the window's bindings to its query. Unless already settled, the
+    /// statement is checked first and the window stays open on failure.
+    fn close_params(&mut self, ctx: &Context) -> anyhow::Result<()> {
+        let Some(Prompt::Params(window)) = &mut self.prompt else {
+            return Ok(());
+        };
+        let bindings = window.bindings();
+        self.store.write_params(window.query(), &bindings)?;
+        let query = window.query().clone();
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.query() == &query) {
+            tab.params = bindings;
+        }
+        let pool = ctx.connections().pool(&self.connection);
+        let check = (!window.settled()).then_some(pool).flatten();
+        let sql = self.tabs.active_mut().editor.sql_to_run();
+        match check.filter(|_| !sql.trim().is_empty()) {
+            Some(pool) => {
+                window.checking();
+                let id = window.id();
+                self.describe(pool, sql, id, Purpose::Check, ctx);
+            }
+            None => self.prompt = None,
+        }
+        Ok(())
+    }
+
+    /// Apply a describe answer to the window that asked, if still open.
+    fn described(&mut self, msg: ParamsMsg) {
+        let Some(Prompt::Params(window)) = &mut self.prompt else {
+            return;
+        };
+        if window.id() != msg.window {
+            return;
+        }
+        match (msg.purpose, msg.result) {
+            (Purpose::Prefill, Ok(specs)) => window.prefill(&specs),
+            (Purpose::Prefill, Err(e)) => window.error(error_chain(&e)),
+            (Purpose::Check, Ok(_)) => self.prompt = None,
+            (Purpose::Check, Err(e)) => window.check_failed(error_chain(&e)),
         }
     }
 
@@ -225,9 +317,11 @@ impl Workspace {
     }
 
     /// Query and help keys: `[` and `]` step through tabs, `n` adds a
-    /// query, `d` deletes the active one and `?` opens help.
-    fn query_key(&mut self, key: KeyEvent) -> Option<KeyOutcome> {
+    /// query, `d` deletes the active one, `p` edits its parameters and `?`
+    /// opens help.
+    fn query_key(&mut self, key: KeyEvent, ctx: &Context) -> Option<KeyOutcome> {
         match key.code {
+            KeyCode::Char('p') => return Some(self.open_params(ctx)),
             KeyCode::Char('[') => self.tabs.prev(),
             KeyCode::Char(']') => self.tabs.next(),
             KeyCode::Char('n') => self.prompt = Some(Prompt::New(TextInput::default())),
@@ -261,6 +355,8 @@ impl Workspace {
                 KeyCode::Char('?') | KeyCode::Esc => false,
                 _ => return Ok(()),
             },
+            // Handled before other prompts; see `handle_key`.
+            Prompt::Params(_) => return Ok(()),
         };
         if submitted {
             // Keep the prompt open on invalid input so it can be corrected.
@@ -275,7 +371,7 @@ impl Workspace {
                     self.store.delete(name)?;
                     self.tabs.remove(name);
                 }
-                Prompt::Help => {}
+                Prompt::Help | Prompt::Params(_) => {}
             }
         }
         self.prompt = None;
@@ -359,6 +455,15 @@ impl Component for Workspace {
     /// focused panel has released input, Esc cancels a running query, `e`
     /// starts editing, and query and help keys apply.
     fn handle_key(&mut self, key: KeyEvent, ctx: &Context) -> KeyOutcome {
+        if let Some(Prompt::Params(window)) = &mut self.prompt {
+            return match window.handle_key(key) {
+                WindowEvent::Consumed => KeyOutcome::Consumed,
+                WindowEvent::Close => match self.close_params(ctx) {
+                    Ok(()) => KeyOutcome::Consumed,
+                    Err(e) => KeyOutcome::Action(Action::Report(format!("{e:#}"))),
+                },
+            };
+        }
         if self.prompt.is_some() {
             return match self.handle_prompt(key) {
                 Ok(()) => KeyOutcome::Consumed,
@@ -393,7 +498,7 @@ impl Component for Workspace {
                 self.tabs.active_mut().editor.insert();
                 return KeyOutcome::Consumed;
             }
-            if let Some(outcome) = self.query_key(key) {
+            if let Some(outcome) = self.query_key(key, ctx) {
                 return outcome;
             }
         }
@@ -475,13 +580,15 @@ impl Component for Workspace {
                 prompt::render_confirm(frame, area, "delete", &format!("Delete {name}.sql?"));
             }
             Some(Prompt::Help) => prompt::render_keys(frame, area, "help", HELP),
+            Some(Prompt::Params(window)) => window.render(frame, area),
             None => {}
         }
     }
 
     fn hints(&self) -> &'static [KeyHint] {
-        match self.prompt {
+        match &self.prompt {
             Some(Prompt::Help) => return HELP_HINTS,
+            Some(Prompt::Params(window)) => return window.hints(),
             Some(_) => return PROMPT_HINTS,
             None => {}
         }
@@ -495,6 +602,17 @@ impl Component for Workspace {
     fn copy_text(&mut self) -> Option<String> {
         self.panel_mut(self.focus).copy_text()
     }
+}
+
+/// An error with its sources, on one line.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message = format!("{message}: {cause}");
+        source = cause.source();
+    }
+    message
 }
 
 #[cfg(test)]
@@ -746,5 +864,35 @@ mod tests {
         assert_eq!(texts[1], ("three".into(), None));
         assert_eq!(texts[2], ("two".into(), None));
         assert_eq!(workspace.store.read(&two).unwrap(), "SELECT 20");
+    }
+
+    #[test]
+    fn p_edits_parameters_that_persist_with_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let connections = connections(&["a"]);
+        let store = QueryStore::new(dir.path());
+        let only = QueryName::parse("only").unwrap();
+        store.write(&only, "SELECT $1").unwrap();
+        let tabs = Tabs::new(QueryTab::open(only.clone(), &store).unwrap());
+        let mut workspace = Workspace::new(id(&connections, "a"), store, tabs, watch(dir.path()));
+        let (shared, _rx) = crate::component::testing::shared(connections);
+        let ctx = shared.context(true);
+
+        press(&mut workspace, KeyCode::Char('p'), &ctx);
+        assert!(matches!(workspace.prompt, Some(Prompt::Params(_))));
+        assert!(workspace.captures_input());
+        // Query keys are the window's while it is open.
+        press(&mut workspace, KeyCode::Char('a'), &ctx);
+        press(&mut workspace, KeyCode::Enter, &ctx);
+        for c in "42".chars() {
+            press(&mut workspace, KeyCode::Char(c), &ctx);
+        }
+        press(&mut workspace, KeyCode::Enter, &ctx);
+        // Not connected: nothing to check, so closing saves and closes.
+        press(&mut workspace, KeyCode::Esc, &ctx);
+        assert!(workspace.prompt.is_none());
+        let saved = workspace.store.read_params(&only).unwrap();
+        assert_eq!(saved.positional[0].text.as_deref(), Some("42"));
+        assert_eq!(workspace.tabs.active().params, saved);
     }
 }

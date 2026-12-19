@@ -13,7 +13,7 @@ use quill_core::{
         CatalogRef, ColumnMetadata, IndexKey, IndexKeySource, IndexMetadata, SchemaRef,
         TableMetadata, TableRef,
     },
-    query::{ParameterValue, QueryExecution, QueryId, QueryRequest},
+    query::{ParameterKey, ParameterSpec, QueryExecution, QueryId, QueryRequest},
     value::{Column, Decimal, Row, Value},
 };
 use scylla::{
@@ -26,6 +26,7 @@ use secrecy::ExposeSecret;
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
     execution::{self, Emitter},
+    param::{self, Param},
 };
 
 /// CQL has no catalogs; one fixed name keeps keyspaces addressable.
@@ -226,24 +227,53 @@ fn row(cql: CqlRow) -> Row {
         .collect()
 }
 
-fn cql_value(value: ParameterValue) -> Option<CqlValue> {
-    Some(match value {
-        ParameterValue::Null => return None,
-        ParameterValue::Boolean(v) => CqlValue::Boolean(v),
-        ParameterValue::Int64(v) => CqlValue::BigInt(v),
-        ParameterValue::UInt64(v) => match i64::try_from(v) {
-            Ok(v) => CqlValue::BigInt(v),
-            Err(_) => CqlValue::Text(v.to_string()),
-        },
-        ParameterValue::Float64(v) => CqlValue::Double(v),
-        ParameterValue::Text(v) => CqlValue::Text(v),
-        ParameterValue::Binary(v) => CqlValue::Blob(v),
-        ParameterValue::Date(v) => CqlValue::Date(v.into()),
-        ParameterValue::Time(v) => CqlValue::Time(v.try_into().ok()?),
-        ParameterValue::Timestamp(v) => CqlValue::Timestamp(v.and_utc().into()),
-        ParameterValue::TimestampWithTimezone(v) => CqlValue::Timestamp(v.to_utc().into()),
-        ParameterValue::Uuid(v) => CqlValue::Uuid(v),
-    })
+/// Parameter text to a CQL scalar by its CQL type, in the vocabulary of
+/// [`cql_type`]. Untyped, collection and other types bind as text; scylla
+/// reports a mismatch against the statement.
+fn cql_value(param: &Param<'_>) -> Result<Option<CqlValue>> {
+    use scylla::value::{CqlDate, CqlDecimal, CqlTime, CqlTimestamp, CqlTimeuuid, CqlVarint};
+    let ty = param
+        .native_type()
+        .map(param::base_type)
+        .unwrap_or_default();
+    match ty.as_str() {
+        "boolean" => Ok(param.map(param::boolean)?.map(CqlValue::Boolean)),
+        "tinyint" => Ok(param.parse::<i8>()?.map(CqlValue::TinyInt)),
+        "smallint" => Ok(param.parse::<i16>()?.map(CqlValue::SmallInt)),
+        "int" => Ok(param.parse::<i32>()?.map(CqlValue::Int)),
+        "bigint" | "counter" => Ok(param.parse::<i64>()?.map(CqlValue::BigInt)),
+        "varint" => Ok(param
+            .parse::<bigdecimal::num_bigint::BigInt>()?
+            .map(|v| CqlValue::Varint(CqlVarint::from(v)))),
+        "decimal" => param.map(|text| {
+            let decimal = CqlDecimal::try_from(param::decimal(text)?)?;
+            Ok::<_, BoxError>(CqlValue::Decimal(decimal))
+        }),
+        "float" => Ok(param.parse::<f32>()?.map(CqlValue::Float)),
+        "double" => Ok(param.parse::<f64>()?.map(CqlValue::Double)),
+        "blob" => Ok(param.map(param::hex)?.map(CqlValue::Blob)),
+        "date" => Ok(param
+            .map(param::date)?
+            .map(|v| CqlValue::Date(CqlDate::from(v)))),
+        "time" => param.map(|text| {
+            let time = CqlTime::try_from(param::time(text)?)?;
+            Ok::<_, BoxError>(CqlValue::Time(time))
+        }),
+        // An offset is honoured; a bare timestamp is UTC.
+        "timestamp" => param.map(|text| {
+            let utc = param::timestamptz(text)
+                .map(|t| t.to_utc())
+                .or_else(|_| param::timestamp(text).map(|t| t.and_utc()))?;
+            Ok::<_, BoxError>(CqlValue::Timestamp(CqlTimestamp::from(utc)))
+        }),
+        "uuid" => Ok(param.parse::<uuid::Uuid>()?.map(CqlValue::Uuid)),
+        "timeuuid" => Ok(param
+            .parse::<uuid::Uuid>()?
+            .map(|v| CqlValue::Timeuuid(CqlTimeuuid::from(v)))),
+        "inet" => Ok(param.parse::<std::net::IpAddr>()?.map(CqlValue::Inet)),
+        "ascii" => Ok(param.owned().map(CqlValue::Ascii)),
+        _ => Ok(param.owned().map(CqlValue::Text)),
+    }
 }
 
 impl CassandraConnectionPool {
@@ -255,15 +285,20 @@ impl CassandraConnectionPool {
             let pager = match (bindings.positional.is_empty(), bindings.named.is_empty()) {
                 (true, true) => session.query_iter(sql, ()).await,
                 (false, true) => {
-                    let values: Vec<_> = bindings.positional.into_iter().map(cql_value).collect();
+                    let values = Param::positional(&bindings.positional)
+                        .map(|p| cql_value(&p))
+                        .collect::<Result<Vec<_>>>()?;
                     session.query_iter(sql, values).await
                 }
                 (true, false) => {
-                    let values: BTreeMap<String, _> = bindings
+                    let values = bindings
                         .named
-                        .into_iter()
-                        .map(|(k, v)| (k, cql_value(v)))
-                        .collect();
+                        .iter()
+                        .map(|(name, input)| {
+                            let param = Param::new(ParameterKey::Name(name.clone()), input);
+                            Ok((name.clone(), cql_value(&param)?))
+                        })
+                        .collect::<Result<BTreeMap<_, _>>>()?;
                     session.query_iter(sql, values).await
                 }
                 (false, false) => {
@@ -317,6 +352,26 @@ impl ConnectionPool for CassandraConnectionPool {
 
     fn execute(&self, request: QueryRequest) -> PoolFuture<'_, QueryExecution> {
         Box::pin(async move { Ok(self.start(request)) })
+    }
+
+    /// Every marker, `?` or `:name`, is reported positionally: scylla names
+    /// each after its column and cannot tell the two apart, and `a > ? AND
+    /// a < ?` names two markers `a`. Positional values bind to named markers
+    /// too, so the name is only a label.
+    fn describe_parameters<'a>(&'a self, sql: &'a str) -> PoolFuture<'a, Vec<ParameterSpec>> {
+        Box::pin(async move {
+            let prepared = self.session.prepare(sql).await.map_err(query_error)?;
+            Ok(prepared
+                .get_variable_col_specs()
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| ParameterSpec {
+                    key: ParameterKey::nth(i),
+                    native_type: Some(cql_type(spec.typ())),
+                    label: Some(spec.name().to_owned()),
+                })
+                .collect())
+        })
     }
 
     fn list_catalogs(&self) -> PoolFuture<'_, Vec<CatalogRef>> {

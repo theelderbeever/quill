@@ -1,5 +1,6 @@
 //! Native Postgres through sqlx.
 mod decode;
+mod encode;
 mod settings;
 pub use settings::{PostgresSettings, SslMode};
 
@@ -9,18 +10,19 @@ use quill_core::{
         CatalogRef, ColumnMetadata, IndexKey, IndexKeySource, IndexMetadata, IndexOrdering,
         SchemaRef, TableMetadata, TableRef,
     },
-    query::{ParameterValue, QueryExecution, QueryId, QueryRequest},
+    query::{ParameterKey, ParameterSpec, QueryExecution, QueryId, QueryRequest},
 };
 use secrecy::ExposeSecret;
 use sqlx::{
-    AssertSqlSafe, ConnectOptions, Executor, PgPool, SqlSafeStr, Statement as _,
-    postgres::{PgArguments, PgConnectOptions, PgSslMode},
-    query::Query,
+    AssertSqlSafe, ConnectOptions, Either, Executor, PgPool, SqlSafeStr, Statement as _,
+    TypeInfo as _,
+    postgres::{PgConnectOptions, PgSslMode},
 };
 
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
     execution::{self, Emitter},
+    param::Param,
     sql::{self, query_error},
 };
 use decode::PgDecoder;
@@ -87,27 +89,6 @@ impl crate::Connect for PostgresConnectionPool {
     }
 }
 
-fn bind(
-    mut query: Query<'static, sqlx::Postgres, PgArguments>,
-    value: ParameterValue,
-) -> Query<'static, sqlx::Postgres, PgArguments> {
-    query = match value {
-        ParameterValue::Null => query.bind(Option::<String>::None),
-        ParameterValue::Boolean(v) => query.bind(v),
-        ParameterValue::Int64(v) => query.bind(v),
-        ParameterValue::UInt64(v) => query.bind(sqlx::types::BigDecimal::from(v)),
-        ParameterValue::Float64(v) => query.bind(v),
-        ParameterValue::Text(v) => query.bind(v),
-        ParameterValue::Binary(v) => query.bind(v),
-        ParameterValue::Date(v) => query.bind(v),
-        ParameterValue::Time(v) => query.bind(v),
-        ParameterValue::Timestamp(v) => query.bind(v),
-        ParameterValue::TimestampWithTimezone(v) => query.bind(v),
-        ParameterValue::Uuid(v) => query.bind(v),
-    };
-    query
-}
-
 impl PostgresConnectionPool {
     /// Unbound SQL runs as a script over the simple protocol: every statement,
     /// each value as server text. Bound SQL is one extended-protocol statement.
@@ -117,6 +98,14 @@ impl PostgresConnectionPool {
             if !request.bindings.named.is_empty() {
                 return Err(Error::UnsupportedOperation("Postgres named parameters"));
             }
+            let sql = AssertSqlSafe(request.sql).into_sql_str();
+            // Convert before acquiring, so bad text fails without a round trip.
+            let bound = (!request.bindings.positional.is_empty())
+                .then(|| {
+                    Param::positional(&request.bindings.positional)
+                        .try_fold(sqlx::query(sql.clone()), |q, p| encode::bind(q, &p))
+                })
+                .transpose()?;
             let mut conn = pool.acquire().await.map_err(query_error)?;
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut *conn)
@@ -130,20 +119,12 @@ impl PostgresConnectionPool {
                         .await;
                 });
             });
-            let sql = AssertSqlSafe(request.sql).into_sql_str();
-            let bound = !request.bindings.positional.is_empty();
             let mut out = Emitter::new(&sender, &control);
             let mut decoder = PgDecoder::default();
             let rowless = {
-                let stream = if bound {
-                    let query = request
-                        .bindings
-                        .positional
-                        .into_iter()
-                        .fold(sqlx::query(sql.clone()), bind);
-                    (&mut *conn).fetch_many(query)
-                } else {
-                    (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone()))
+                let stream = match bound {
+                    Some(query) => (&mut *conn).fetch_many(query),
+                    None => (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone())),
                 };
                 sql::drive(stream, &mut out, &mut decoder, |r| r.rows_affected()).await?
             };
@@ -223,6 +204,27 @@ impl ConnectionPool for PostgresConnectionPool {
 
     fn execute(&self, request: QueryRequest) -> PoolFuture<'_, QueryExecution> {
         Box::pin(async move { Ok(self.start(request)) })
+    }
+
+    /// The server infers each `$n` type while preparing.
+    fn describe_parameters<'a>(&'a self, sql: &'a str) -> PoolFuture<'a, Vec<ParameterSpec>> {
+        Box::pin(async move {
+            let sql = AssertSqlSafe(sql.to_owned()).into_sql_str();
+            let statement = (&self.inner).prepare(sql).await.map_err(query_error)?;
+            Ok(match statement.parameters() {
+                Some(Either::Left(types)) => types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| ParameterSpec {
+                        key: ParameterKey::nth(i),
+                        native_type: Some(ty.name().to_lowercase()),
+                        label: None,
+                    })
+                    .collect(),
+                Some(Either::Right(count)) => sql::untyped(count),
+                None => Vec::new(),
+            })
+        })
     }
 
     // Postgres connections can inspect only their current database.

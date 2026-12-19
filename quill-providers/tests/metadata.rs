@@ -69,7 +69,7 @@ async fn postgres_metadata() -> std::result::Result<(), Box<dyn std::error::Erro
         sslmode: quill_providers::postgres::SslMode::Disable,
         host: "localhost".into(),
         port: 5432,
-        database: "quilt_test".into(),
+        database: "quill_test".into(),
         user: "quill".into(),
         password: Some("password".into()),
         tls: None,
@@ -95,7 +95,7 @@ async fn mysql_metadata() -> std::result::Result<(), Box<dyn std::error::Error>>
     let pool = MysqlConnectionPool::connect(&MysqlSettings {
         host: "localhost".into(),
         port: 3306,
-        database: "quilt_test".into(),
+        database: "quill_test".into(),
         user: "quill".into(),
         password: Some("password".into()),
         tls: tls(),
@@ -107,7 +107,7 @@ async fn mysql_metadata() -> std::result::Result<(), Box<dyn std::error::Error>>
         "CREATE TABLE quill_metadata_items (id INTEGER PRIMARY KEY, title VARCHAR(100) NOT NULL)",
     )
     .await?;
-    let result = discover(&pool, "quilt_test", "quill_metadata_items")
+    let result = discover(&pool, "quill_test", "quill_metadata_items")
         .await
         .map(drop);
     run(&pool, "DROP TABLE quill_metadata_items").await?;

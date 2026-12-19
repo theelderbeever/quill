@@ -7,7 +7,7 @@ kind = "postgres"
 sslmode = "disable"
 host = "localhost"
 port = 5432
-database = "quilt_test"
+database = "quill_test"
 user = "quill"
 password = "password"
 
@@ -15,7 +15,7 @@ password = "password"
 kind = "mysql"
 host = "localhost"
 port = 3306
-database = "quilt_test"
+database = "quill_test"
 user = "quill"
 password = "password"
 tls = { ca_cert = "docker/tls/certs/ca.pem" }
@@ -23,7 +23,7 @@ tls = { ca_cert = "docker/tls/certs/ca.pem" }
 [connection.clickhouse]
 kind = "clickhouse"
 host = "localhost:8443"
-database = "quilt_test"
+database = "quill_test"
 user = "quill"
 password = "password"
 tls = { ca_cert = "docker/tls/certs/ca.pem" }

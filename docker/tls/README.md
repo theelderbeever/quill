@@ -34,7 +34,7 @@ Example verification:
 curl --cacert docker/tls/certs/ca.pem --user quill:password https://localhost:8443/ping
 curl --cacert docker/tls/certs/ca.pem https://localhost:9000/health
 mysql --host=127.0.0.1 --user=quill --password \
-  --ssl-mode=VERIFY_IDENTITY --ssl-ca=docker/tls/certs/ca.pem quilt_test
+  --ssl-mode=VERIFY_IDENTITY --ssl-ca=docker/tls/certs/ca.pem quill_test
 ```
 
 To return to plaintext, recreate the services with the base configuration:

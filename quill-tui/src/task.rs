@@ -2,6 +2,7 @@
 pub mod catalog;
 pub mod derive;
 pub mod page;
+pub mod params;
 pub mod run;
 pub mod stats;
 pub mod watch;

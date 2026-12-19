@@ -1,6 +1,7 @@
 //! One tab per saved query, each with its own editor, results and run.
 use std::ops::Range;
 
+use quill_core::query::{Bindings, QueryRequest};
 use ratatui::text::{Line, Span};
 
 use super::{editor::Editor, results::Results, stats::Stats};
@@ -19,14 +20,20 @@ pub struct QueryTab {
     pub editor: Editor,
     pub results: Results,
     pub stats: Stats,
+    /// Bound to every run, in order, unchecked against the statement.
+    pub params: Bindings,
     run: Option<Run>,
 }
 
 impl QueryTab {
-    /// Open `query`, resuming its saved text.
+    /// Open `query`, resuming its saved text and parameters.
     pub fn open(query: QueryName, store: &QueryStore) -> anyhow::Result<Self> {
         let editor = Editor::new(store.read(&query)?)?;
-        Ok(Self::new(query, editor))
+        let params = store.read_params(&query)?;
+        Ok(Self {
+            params,
+            ..Self::new(query, editor)
+        })
     }
 
     pub fn new(query: QueryName, editor: Editor) -> Self {
@@ -35,6 +42,7 @@ impl QueryTab {
             editor,
             results: Results::new(),
             stats: Stats::new(),
+            params: Bindings::new(),
             run: None,
         }
     }
@@ -92,7 +100,11 @@ impl QueryTab {
         if sql.trim().is_empty() {
             return report("nothing to run".into());
         }
-        let run = Run::start(pool, sql, ctx.shared.messages.clone());
+        let request = QueryRequest {
+            sql,
+            bindings: self.params.clone(),
+        };
+        let run = Run::start(pool, request, ctx.shared.messages.clone());
         self.stats.started(run.id());
         self.run = Some(run);
         self.results.running();
@@ -392,7 +404,11 @@ mod tests {
         let pool = SqliteConnectionPool::connect(&settings).await.unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut tabs = three();
-        tabs.active_mut().run = Some(Run::start(std::sync::Arc::new(pool), "SELECT 1".into(), tx));
+        tabs.active_mut().run = Some(Run::start(
+            std::sync::Arc::new(pool),
+            QueryRequest::new("SELECT 1"),
+            tx,
+        ));
         tabs.sync(&[name("c")], &name("c"), &store()).unwrap();
         assert_eq!(names(&tabs), ["b", "c"]);
     }

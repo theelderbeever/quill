@@ -12,7 +12,7 @@ use quill_core::{
         CatalogRef, ColumnMetadata, IndexKey, IndexKeySource, IndexMetadata, IndexOrdering,
         SchemaRef, TableMetadata, TableRef,
     },
-    query::{ParameterValue, QueryExecution, QueryId, QueryRequest},
+    query::{ParameterSpec, QueryExecution, QueryId, QueryRequest},
     value::{Column, Row, Value},
 };
 use sqlx::{
@@ -25,6 +25,7 @@ use sqlx::{
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
     execution::{self, Emitter},
+    param::{self, Param},
     sql::{self, RowDecoder, query_error},
 };
 
@@ -166,27 +167,28 @@ fn decode(row: &SqliteRow, i: usize) -> Value {
     })
 }
 
+/// Bind `param` by SQLite type affinity: names containing `int` bind as
+/// integers, `real`/`floa`/`doub` as floats, `blob` as bytes and `bool` as a
+/// boolean. Everything else, dates included, binds as text.
 fn bind(
     query: Query<'static, Sqlite, SqliteArguments>,
-    value: ParameterValue,
-) -> Query<'static, Sqlite, SqliteArguments> {
-    match value {
-        ParameterValue::Null => query.bind(Option::<String>::None),
-        ParameterValue::Boolean(v) => query.bind(v),
-        ParameterValue::Int64(v) => query.bind(v),
-        ParameterValue::UInt64(v) => match i64::try_from(v) {
-            Ok(v) => query.bind(v),
-            Err(_) => query.bind(v.to_string()),
-        },
-        ParameterValue::Float64(v) => query.bind(v),
-        ParameterValue::Text(v) => query.bind(v),
-        ParameterValue::Binary(v) => query.bind(v),
-        ParameterValue::Date(v) => query.bind(v),
-        ParameterValue::Time(v) => query.bind(v),
-        ParameterValue::Timestamp(v) => query.bind(v),
-        ParameterValue::TimestampWithTimezone(v) => query.bind(v),
-        ParameterValue::Uuid(v) => query.bind(v.to_string()),
-    }
+    param: &Param<'_>,
+) -> Result<Query<'static, Sqlite, SqliteArguments>> {
+    let ty = param
+        .native_type()
+        .map(param::base_type)
+        .unwrap_or_default();
+    Ok(if ty.starts_with("bool") {
+        query.bind(param.map(param::boolean)?)
+    } else if ty.contains("int") {
+        query.bind(param.parse::<i64>()?)
+    } else if ["real", "floa", "doub"].iter().any(|t| ty.contains(t)) {
+        query.bind(param.parse::<f64>()?)
+    } else if ty == "blob" {
+        query.bind(param.map(param::hex)?)
+    } else {
+        query.bind(param.owned())
+    })
 }
 
 impl SqliteConnectionPool {
@@ -198,20 +200,20 @@ impl SqliteConnectionPool {
             if !request.bindings.named.is_empty() {
                 return Err(Error::UnsupportedOperation("SQLite named parameters"));
             }
-            let mut conn = pool.acquire().await.map_err(query_error)?;
             let sql = AssertSqlSafe(request.sql).into_sql_str();
-            let bound = !request.bindings.positional.is_empty();
+            // Convert before acquiring, so bad text fails without a round trip.
+            let bound = (!request.bindings.positional.is_empty())
+                .then(|| {
+                    Param::positional(&request.bindings.positional)
+                        .try_fold(sqlx::query(sql.clone()), |q, p| bind(q, &p))
+                })
+                .transpose()?;
+            let mut conn = pool.acquire().await.map_err(query_error)?;
             let mut out = Emitter::new(&sender, &control);
             let rowless = {
-                let stream = if bound {
-                    let query = request
-                        .bindings
-                        .positional
-                        .into_iter()
-                        .fold(sqlx::query(sql.clone()), bind);
-                    (&mut *conn).fetch_many(query)
-                } else {
-                    (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone()))
+                let stream = match bound {
+                    Some(query) => (&mut *conn).fetch_many(query),
+                    None => (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone())),
                 };
                 sql::drive(stream, &mut out, &mut SqliteDecoder, |r| r.rows_affected()).await?
             };
@@ -242,6 +244,21 @@ impl ConnectionPool for SqliteConnectionPool {
 
     fn execute(&self, request: QueryRequest) -> PoolFuture<'_, QueryExecution> {
         Box::pin(async move { Ok(self.start(request)) })
+    }
+
+    /// SQLite reports only a count; sqlx exposes no parameter names.
+    fn describe_parameters<'a>(&'a self, sql: &'a str) -> PoolFuture<'a, Vec<ParameterSpec>> {
+        Box::pin(async move {
+            let sql = AssertSqlSafe(sql.to_owned()).into_sql_str();
+            let statement = (&self.inner).prepare(sql).await.map_err(query_error)?;
+            Ok(sql::untyped(statement.parameters().map_or(
+                0,
+                |p| match p {
+                    sqlx::Either::Left(types) => types.len(),
+                    sqlx::Either::Right(count) => count,
+                },
+            )))
+        })
     }
 
     fn list_catalogs(&self) -> PoolFuture<'_, Vec<CatalogRef>> {

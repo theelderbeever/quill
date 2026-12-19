@@ -25,7 +25,7 @@ impl Run {
     /// Collect the results in memory.
     pub fn start(
         pool: Arc<dyn ConnectionPool>,
-        sql: String,
+        request: QueryRequest,
         messages: UnboundedSender<Msg>,
     ) -> Self {
         let id = RunId::next();
@@ -34,7 +34,7 @@ impl Run {
             let progress = progress.clone();
             async move {
                 let result = async {
-                    let execution = pool.execute(QueryRequest::new(sql)).await?;
+                    let execution = pool.execute(request).await?;
                     let started = RunMsg::Started {
                         run: id,
                         query: execution.id,

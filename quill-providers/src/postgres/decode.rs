@@ -10,8 +10,8 @@ use sqlx::{
 
 use crate::sql::RowDecoder;
 
-#[derive(Debug, Clone, Copy)]
-enum Scalar {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scalar {
     Bool,
     Int2,
     Int4,
@@ -33,22 +33,25 @@ enum Scalar {
 }
 
 impl Scalar {
+    /// sqlx's uppercase type name, or a SQL spelling such as `bigint`.
     fn parse(name: &str) -> Self {
         match name {
-            "BOOL" => Self::Bool,
-            "INT2" => Self::Int2,
-            "INT4" => Self::Int4,
-            "INT8" => Self::Int8,
+            "BOOL" | "BOOLEAN" => Self::Bool,
+            "INT2" | "SMALLINT" => Self::Int2,
+            "INT4" | "INT" | "INTEGER" => Self::Int4,
+            "INT8" | "BIGINT" => Self::Int8,
             "OID" => Self::Oid,
-            "FLOAT4" => Self::Float4,
-            "FLOAT8" => Self::Float8,
-            "NUMERIC" => Self::Numeric,
-            "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" => Self::Text,
+            "FLOAT4" | "REAL" => Self::Float4,
+            "FLOAT8" | "DOUBLE PRECISION" => Self::Float8,
+            "NUMERIC" | "DECIMAL" => Self::Numeric,
+            "TEXT" | "VARCHAR" | "CHARACTER VARYING" | "BPCHAR" | "CHARACTER" | "NAME" => {
+                Self::Text
+            }
             "BYTEA" => Self::Bytea,
             "DATE" => Self::Date,
             "TIME" => Self::Time,
-            "TIMESTAMP" => Self::Timestamp,
-            "TIMESTAMPTZ" => Self::TimestampTz,
+            "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => Self::Timestamp,
+            "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => Self::TimestampTz,
             "UUID" => Self::Uuid,
             "JSON" | "JSONB" => Self::Json,
             "VOID" => Self::Void,
@@ -57,18 +60,42 @@ impl Scalar {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Kind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
     Scalar(Scalar),
     Array(Scalar),
 }
 
 impl Kind {
     fn of(column: &PgColumn) -> Self {
-        let name = column.type_info().name();
-        match name.strip_suffix("[]") {
-            Some(element) => Self::Array(Scalar::parse(element)),
-            None => Self::Scalar(Scalar::parse(name)),
+        Self::parse(column.type_info().name())
+    }
+
+    /// A type name in any case, as sqlx reports it (`INT4[]`), as SQL spells
+    /// it (`integer[]`, `varchar(20)`), or as the catalog does (`_int4`).
+    pub(super) fn parse(name: &str) -> Self {
+        let name = name.trim().to_uppercase();
+        let (base, array) = match name.strip_suffix("[]") {
+            Some(element) => (element, true),
+            None => match name.strip_prefix('_') {
+                Some(element) => (element, true),
+                None => (name.as_str(), false),
+            },
+        };
+        // `timestamp(3) with time zone` is `timestamp with time zone`.
+        let base = match base.split_once('(') {
+            Some((head, rest)) => {
+                let tail = rest.split_once(')').map_or("", |(_, tail)| tail);
+                format!("{head} {tail}")
+            }
+            None => base.to_owned(),
+        };
+        let base = base.split_whitespace().collect::<Vec<_>>().join(" ");
+        let scalar = Scalar::parse(&base);
+        if array {
+            Self::Array(scalar)
+        } else {
+            Self::Scalar(scalar)
         }
     }
 }
