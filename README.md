@@ -91,3 +91,20 @@ ca_cert = "/path/to/ca.pem" # Optional; otherwise use system trust roots.
 
 The typed `sslmode` setting takes precedence over `params.sslmode`. Other providers
 retain their existing TLS defaults.
+
+Secret fields (`password`, object store keys and tokens, and object store `options`)
+accept a literal or an external source, resolved each time the connection opens:
+
+```toml
+password = "hunter2"                                       # literal
+password = { env = "APP_DB_PASSWORD" }                     # environment variable
+password = { file = "/run/secrets/app-db" }                # file contents
+password = { command = ["op", "read", "op://app/db/pw"] }  # command stdout
+```
+
+See [serde-secret](https://github.com/theelderbeever/serde-secret) for details.
+
+Every path in a connection file (TLS certificates and keys, SQLite databases,
+DataFusion local stores, secret `file` sources, `queries`) expands a leading `~`
+to the home directory and resolves relative paths against the directory of the
+connection file.

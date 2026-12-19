@@ -1,7 +1,10 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
-use secrecy::SecretString;
+use quill_core::path::ConfigPath;
 use serde::Deserialize;
+use serde_secret::SecretSource;
+
+use crate::settings::{SettingsError, anchor_secret, resolve_secret};
 use url::Url;
 
 /// An embedded query session with object stores and named file tables.
@@ -47,6 +50,13 @@ impl DatafusionSettings {
     const fn default_retained_metrics() -> u64 {
         Self::DEFAULT_RETAINED_METRICS
     }
+
+    /// Resolve relative paths against `base`, the configuring file's directory.
+    pub fn anchor_paths(&mut self, base: &Path) {
+        for store in &mut self.object_stores {
+            store.anchor_paths(base);
+        }
+    }
 }
 
 /// A store with named tables. Typed fields override `options`, which override
@@ -56,7 +66,7 @@ pub struct ObjectStoreSettings {
     #[serde(flatten)]
     pub provider: ObjectStoreProvider,
     #[serde(default)]
-    pub options: BTreeMap<String, SecretString>,
+    pub options: BTreeMap<String, SecretSource>,
     #[serde(default)]
     pub tables: Vec<FileTableSettings>,
 }
@@ -67,7 +77,7 @@ pub struct ObjectStoreSettings {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ObjectStoreProvider {
     Local {
-        path: std::path::PathBuf,
+        path: ConfigPath,
     },
     Aws {
         url: Url,
@@ -75,9 +85,9 @@ pub enum ObjectStoreProvider {
         from_env: bool,
         region: Option<String>,
         endpoint: Option<String>,
-        access_key_id: Option<SecretString>,
-        secret_access_key: Option<SecretString>,
-        session_token: Option<SecretString>,
+        access_key_id: Option<SecretSource>,
+        secret_access_key: Option<SecretSource>,
+        session_token: Option<SecretSource>,
         allow_http: Option<bool>,
     },
     Azure {
@@ -85,16 +95,16 @@ pub enum ObjectStoreProvider {
         #[serde(default)]
         from_env: bool,
         account: Option<String>,
-        access_key: Option<SecretString>,
-        sas_token: Option<SecretString>,
+        access_key: Option<SecretSource>,
+        sas_token: Option<SecretSource>,
         allow_http: Option<bool>,
     },
     Gcp {
         url: Url,
         #[serde(default)]
         from_env: bool,
-        service_account_path: Option<String>,
-        service_account_key: Option<SecretString>,
+        service_account_path: Option<ConfigPath>,
+        service_account_key: Option<SecretSource>,
     },
 }
 
@@ -102,9 +112,11 @@ impl ObjectStoreProvider {
     /// The store's URL, or its directory for a local store.
     ///
     /// ```
+    /// # use quill_core::path::ConfigPath;
     /// # use quill_providers::datafusion::ObjectStoreProvider;
-    /// let local = ObjectStoreProvider::Local { path: "/data".into() };
+    /// let local = ObjectStoreProvider::Local { path: ConfigPath::new("/data")? };
     /// assert_eq!(local.location(), "/data");
+    /// # Ok::<(), quill_core::path::HomeDirUnknown>(())
     /// ```
     pub fn location(&self) -> &str {
         match self {
@@ -115,13 +127,50 @@ impl ObjectStoreProvider {
 }
 
 impl ObjectStoreSettings {
-    pub(super) fn build(
+    fn anchor_paths(&mut self, base: &Path) {
+        let provider = match &mut self.provider {
+            ObjectStoreProvider::Local { path } => {
+                path.anchor(base);
+                vec![]
+            }
+            ObjectStoreProvider::Aws {
+                access_key_id,
+                secret_access_key,
+                session_token,
+                ..
+            } => vec![access_key_id, secret_access_key, session_token],
+            ObjectStoreProvider::Azure {
+                access_key,
+                sas_token,
+                ..
+            } => vec![access_key, sas_token],
+            ObjectStoreProvider::Gcp {
+                service_account_path,
+                service_account_key,
+                ..
+            } => {
+                if let Some(path) = service_account_path {
+                    path.anchor(base);
+                }
+                vec![service_account_key]
+            }
+        };
+        for source in provider
+            .into_iter()
+            .flatten()
+            .chain(self.options.values_mut())
+        {
+            anchor_secret(source, base);
+        }
+    }
+
+    pub(super) async fn build(
         &self,
     ) -> std::result::Result<
         (Url, std::sync::Arc<dyn object_store::ObjectStore>),
         ObjectStoreBuildError,
     > {
-        use secrecy::ExposeSecret;
+        use serde_secret::ExposeSecret;
         match &self.provider {
             ObjectStoreProvider::Local { path } => {
                 if !(self.options.is_empty()) {
@@ -129,7 +178,7 @@ impl ObjectStoreSettings {
                         "local stores do not accept provider options",
                     ));
                 }
-                let path = std::fs::canonicalize(path)?;
+                let path = std::fs::canonicalize(&**path)?;
                 if !(path.is_dir()) {
                     return Err(ObjectStoreBuildError::InvalidConfiguration(
                         "local store path must be a directory",
@@ -174,7 +223,8 @@ impl ObjectStoreSettings {
                     object_store::aws::AmazonS3Builder::new()
                 };
                 for (key, value) in &self.options {
-                    builder = builder.with_config(key.parse()?, value.expose_secret());
+                    builder = builder
+                        .with_config(key.parse()?, resolve_secret(value).await?.expose_secret());
                 }
                 if let Some(value) = region {
                     builder = builder.with_config("aws_region".parse()?, value.to_string());
@@ -183,14 +233,17 @@ impl ObjectStoreSettings {
                     builder = builder.with_config("aws_endpoint".parse()?, value.to_string());
                 }
                 if let Some(value) = access_key_id {
+                    let value = resolve_secret(value).await?;
                     builder =
                         builder.with_config("aws_access_key_id".parse()?, value.expose_secret());
                 }
                 if let Some(value) = secret_access_key {
+                    let value = resolve_secret(value).await?;
                     builder = builder
                         .with_config("aws_secret_access_key".parse()?, value.expose_secret());
                 }
                 if let Some(value) = session_token {
+                    let value = resolve_secret(value).await?;
                     builder =
                         builder.with_config("aws_session_token".parse()?, value.expose_secret());
                 }
@@ -229,17 +282,20 @@ impl ObjectStoreSettings {
                     object_store::azure::MicrosoftAzureBuilder::new()
                 };
                 for (key, value) in &self.options {
-                    builder = builder.with_config(key.parse()?, value.expose_secret());
+                    builder = builder
+                        .with_config(key.parse()?, resolve_secret(value).await?.expose_secret());
                 }
                 if let Some(value) = account {
                     builder = builder
                         .with_config("azure_storage_account_name".parse()?, value.to_string());
                 }
                 if let Some(value) = access_key {
+                    let value = resolve_secret(value).await?;
                     builder = builder
                         .with_config("azure_storage_account_key".parse()?, value.expose_secret());
                 }
                 if let Some(value) = sas_token {
+                    let value = resolve_secret(value).await?;
                     builder = builder
                         .with_config("azure_storage_sas_key".parse()?, value.expose_secret());
                 }
@@ -276,13 +332,19 @@ impl ObjectStoreSettings {
                     object_store::gcp::GoogleCloudStorageBuilder::new()
                 };
                 for (key, value) in &self.options {
-                    builder = builder.with_config(key.parse()?, value.expose_secret());
-                }
-                if let Some(value) = service_account_path {
                     builder = builder
-                        .with_config("google_service_account_path".parse()?, value.to_string());
+                        .with_config(key.parse()?, resolve_secret(value).await?.expose_secret());
+                }
+                if let Some(path) = service_account_path {
+                    let path = path
+                        .to_str()
+                        .ok_or(ObjectStoreBuildError::InvalidConfiguration(
+                            "service account path must be valid UTF-8",
+                        ))?;
+                    builder = builder.with_config("google_service_account_path".parse()?, path);
                 }
                 if let Some(value) = service_account_key {
+                    let value = resolve_secret(value).await?;
                     builder = builder
                         .with_config("google_service_account_key".parse()?, value.expose_secret());
                 }
@@ -340,8 +402,45 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rejects_unknown_provider_options() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn anchors_and_resolves_store_secrets()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use serde_secret::ExposeSecret;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("key"), "from-file\n")?;
+        std::fs::write(dir.path().join("region"), "us-west-2")?;
+        let mut config: DatafusionSettings = toml::from_str(
+            r#"
+            [[object_stores]]
+            kind = "aws"
+            url = "s3://analytics"
+            secret_access_key = { file = "key" }
+            options = { aws_region = { file = "region" } }
+        "#,
+        )?;
+        config.anchor_paths(dir.path());
+        let store = &config.object_stores[0];
+        let ObjectStoreProvider::Aws {
+            secret_access_key: Some(key),
+            ..
+        } = &store.provider
+        else {
+            panic!("expected aws secret");
+        };
+        assert_eq!(resolve_secret(key).await?.expose_secret(), "from-file");
+        assert_eq!(
+            resolve_secret(&store.options["aws_region"])
+                .await?
+                .expose_secret(),
+            "us-west-2"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_provider_options()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store: ObjectStoreSettings = toml::from_str(
             r#"
             kind = "aws"
@@ -349,7 +448,7 @@ mod tests {
             options = { typo_region = "us-east-1" }
         "#,
         )?;
-        assert!(store.build().is_err());
+        assert!(store.build().await.is_err());
         Ok(())
     }
 }
@@ -363,4 +462,6 @@ pub enum ObjectStoreBuildError {
     Io(#[from] std::io::Error),
     #[error("object store configuration or construction failed")]
     Store(#[from] object_store::Error),
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
 }

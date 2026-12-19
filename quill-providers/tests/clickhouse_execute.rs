@@ -5,6 +5,7 @@ mod execution;
 use execution::{TestResult, bound, driver_error, failures, nulls, outcome, param, rows, tls};
 use quill_core::query::*;
 use quill_providers::{Connect, clickhouse::*};
+use serde_secret::SecretSource;
 
 fn settings(user: &str) -> ClickhouseSettings {
     ClickhouseSettings {
@@ -16,7 +17,7 @@ fn settings(user: &str) -> ClickhouseSettings {
         .into(),
         database: "default".into(),
         user: Some(user.into()),
-        password: Some("password".into()),
+        password: Some(SecretSource::Literal("password".into())),
         tls: tls(),
         params: Default::default(),
     }

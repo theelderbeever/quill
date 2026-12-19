@@ -394,10 +394,14 @@ mod tests {
 
     #[tokio::test]
     async fn sync_keeps_a_running_tab() {
-        use quill_providers::{Connect, settings::SqliteSettings, sqlite::SqliteConnectionPool};
+        use quill_providers::{
+            Connect,
+            settings::SqliteSettings,
+            sqlite::{SqliteConnectionPool, SqliteDatabase},
+        };
         let settings = SqliteSettings {
             databases: Vec::new(),
-            path: ":memory:".into(),
+            path: SqliteDatabase::Memory,
             busy_timeout_ms: 5000,
             params: Default::default(),
         };

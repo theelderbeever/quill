@@ -2,7 +2,7 @@
 mod settings;
 pub use settings::MysqlSettings;
 
-use crate::settings::SettingsError;
+use crate::settings::{SettingsError, resolve_optional_secret};
 use quill_core::error::BoxError;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use quill_core::{
     query::{ParameterSpec, QueryExecution, QueryId, QueryRequest},
     value::{Column, Row, Value},
 };
-use secrecy::ExposeSecret;
+use serde_secret::{ExposeSecret, SecretString};
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, MySql, MySqlPool, Row as _, SqlSafeStr,
     Statement as _, TypeInfo, ValueRef,
@@ -44,7 +44,10 @@ fn driver(error: sqlx::Error) -> Error {
 }
 
 impl MysqlSettings {
-    fn options(&self) -> Result<MySqlConnectOptions, SettingsError> {
+    fn options(
+        &self,
+        password: Option<&SecretString>,
+    ) -> Result<MySqlConnectOptions, SettingsError> {
         if !self.params.is_empty() {
             return Err(SettingsError::UnsupportedParams("MySQL"));
         }
@@ -55,7 +58,7 @@ impl MysqlSettings {
             .username(&self.user)
             .ssl_mode(MySqlSslMode::Disabled)
             .disable_statement_logging();
-        if let Some(password) = &self.password {
+        if let Some(password) = password {
             options = options.password(password.expose_secret());
         }
         if let Some(tls) = &self.tls {
@@ -78,7 +81,8 @@ impl crate::Connect for MysqlConnectionPool {
 
     async fn connect(settings: &Self::Settings) -> Result<Self> {
         let connect = async {
-            let inner = MySqlPool::connect_with(settings.options()?).await?;
+            let password = resolve_optional_secret(settings.password.as_ref()).await?;
+            let inner = MySqlPool::connect_with(settings.options(password.as_ref())?).await?;
             Ok::<_, BoxError>(Self { inner })
         };
         connect.await.map_err(|source| Error::DriverConnect {

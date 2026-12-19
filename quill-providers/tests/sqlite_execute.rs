@@ -10,7 +10,7 @@ use quill_providers::{Connect, sqlite::*};
 async fn sqlite_execution() -> TestResult {
     let pool = SqliteConnectionPool::connect(&SqliteSettings {
         databases: Vec::new(),
-        path: ":memory:".into(),
+        path: SqliteDatabase::Memory,
         busy_timeout_ms: 5000,
         params: Default::default(),
     })
@@ -32,7 +32,7 @@ async fn sqlite_bindings_scripts_and_empty_columns() -> TestResult {
     use quill_core::value::Value;
     use quill_providers::ConnectionPool;
     let pool = SqliteConnectionPool::connect(&SqliteSettings {
-        path: ":memory:".into(),
+        path: SqliteDatabase::Memory,
         databases: Vec::new(),
         busy_timeout_ms: 5000,
         params: Default::default(),
@@ -73,7 +73,7 @@ async fn sqlite_bindings_scripts_and_empty_columns() -> TestResult {
 
 async fn memory() -> Result<SqliteConnectionPool, quill_core::error::Error> {
     SqliteConnectionPool::connect(&SqliteSettings {
-        path: ":memory:".into(),
+        path: SqliteDatabase::Memory,
         databases: Vec::new(),
         busy_timeout_ms: 5000,
         params: Default::default(),

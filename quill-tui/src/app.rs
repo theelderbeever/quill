@@ -600,7 +600,11 @@ mod tests {
 
     #[tokio::test]
     async fn runs_a_query_and_pages_through_the_results() {
-        use quill_providers::{Connect, settings::SqliteSettings, sqlite::SqliteConnectionPool};
+        use quill_providers::{
+            Connect,
+            settings::SqliteSettings,
+            sqlite::{SqliteConnectionPool, SqliteDatabase},
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
@@ -625,7 +629,7 @@ mod tests {
         let lite = id(&app.shared.connections, "lite");
         let settings = SqliteSettings {
             databases: Vec::new(),
-            path: ":memory:".into(),
+            path: SqliteDatabase::Memory,
             busy_timeout_ms: 5000,
             params: Default::default(),
         };
@@ -688,7 +692,11 @@ mod tests {
 
     #[tokio::test]
     async fn tabs_keep_their_results_until_disconnect() {
-        use quill_providers::{Connect, settings::SqliteSettings, sqlite::SqliteConnectionPool};
+        use quill_providers::{
+            Connect,
+            settings::SqliteSettings,
+            sqlite::{SqliteConnectionPool, SqliteDatabase},
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
@@ -707,7 +715,7 @@ mod tests {
         let lite = id(&app.shared.connections, "lite");
         let settings = SqliteSettings {
             databases: Vec::new(),
-            path: ":memory:".into(),
+            path: SqliteDatabase::Memory,
             busy_timeout_ms: 5000,
             params: Default::default(),
         };
@@ -766,7 +774,7 @@ mod tests {
 
         let settings = SqliteSettings {
             databases: Vec::new(),
-            path: ":memory:".into(),
+            path: quill_providers::sqlite::SqliteDatabase::Memory,
             busy_timeout_ms: 5000,
             params: Default::default(),
         };
