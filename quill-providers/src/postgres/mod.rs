@@ -98,6 +98,14 @@ impl PostgresConnectionPool {
             if !request.bindings.named.is_empty() {
                 return Err(Error::UnsupportedOperation("Postgres named parameters"));
             }
+            let sql = AssertSqlSafe(request.sql).into_sql_str();
+            // Convert before acquiring, so bad text fails without a round trip.
+            let bound = (!request.bindings.positional.is_empty())
+                .then(|| {
+                    Param::positional(&request.bindings.positional)
+                        .try_fold(sqlx::query(sql.clone()), |q, p| encode::bind(q, &p))
+                })
+                .transpose()?;
             let mut conn = pool.acquire().await.map_err(query_error)?;
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut *conn)
@@ -111,17 +119,12 @@ impl PostgresConnectionPool {
                         .await;
                 });
             });
-            let sql = AssertSqlSafe(request.sql).into_sql_str();
-            let bound = !request.bindings.positional.is_empty();
             let mut out = Emitter::new(&sender, &control);
             let mut decoder = PgDecoder::default();
             let rowless = {
-                let stream = if bound {
-                    let query = Param::positional(&request.bindings.positional)
-                        .try_fold(sqlx::query(sql.clone()), |q, p| encode::bind(q, &p))?;
-                    (&mut *conn).fetch_many(query)
-                } else {
-                    (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone()))
+                let stream = match bound {
+                    Some(query) => (&mut *conn).fetch_many(query),
+                    None => (&mut *conn).fetch_many(sqlx::raw_sql(sql.clone())),
                 };
                 sql::drive(stream, &mut out, &mut decoder, |r| r.rows_affected()).await?
             };
