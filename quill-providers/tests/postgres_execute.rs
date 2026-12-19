@@ -8,6 +8,7 @@ use quill_providers::{
     Connect, ConnectionPool,
     postgres::{PostgresConnectionPool, PostgresSettings},
 };
+use serde_secret::SecretSource;
 
 async fn pool() -> quill_core::error::Result<PostgresConnectionPool> {
     PostgresConnectionPool::connect(&PostgresSettings {
@@ -16,7 +17,7 @@ async fn pool() -> quill_core::error::Result<PostgresConnectionPool> {
         port: 5432,
         database: "quill_test".into(),
         user: "quill".into(),
-        password: Some("password".into()),
+        password: Some(SecretSource::Literal("password".into())),
         tls: None,
         params: Default::default(),
     })

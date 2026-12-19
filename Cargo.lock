@@ -3855,6 +3855,7 @@ dependencies = [
  "quill-providers",
  "quill-tui",
  "serde",
+ "serde-secret",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3895,8 +3896,8 @@ dependencies = [
  "openssl",
  "quill-core",
  "scylla",
- "secrecy",
  "serde",
+ "serde-secret",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -4636,6 +4637,16 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde-secret"
+version = "0.1.0"
+source = "git+https://github.com/theelderbeever/serde-secret.git#d3ba83d28f07f7f95eb24f1aca74916a249d60ea"
+dependencies = [
+ "secrecy",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

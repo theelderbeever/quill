@@ -6,7 +6,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use quill_core::metadata::TableRef;
+use quill_core::{metadata::TableRef, path::ConfigPath};
 use quill_providers::{
     Connect, ConnectionPool, PoolFuture,
     cassandra::CassandraConnectionPool,
@@ -37,9 +37,19 @@ struct ConnectionsToml {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Connection {
     /// Saved query directory, relative to the file's directory.
-    pub queries: Option<PathBuf>,
+    pub queries: Option<ConfigPath>,
     #[serde(flatten)]
     pub driver: ConnectionSettings,
+}
+
+impl Connection {
+    /// Resolve relative paths against `base`, the configuring file's directory.
+    pub fn anchor_paths(&mut self, base: &Path) {
+        if let Some(queries) = &mut self.queries {
+            queries.anchor(base);
+        }
+        self.driver.anchor_paths(base);
+    }
 }
 
 /// Per-vendor connection definition, selected by the `kind` discriminant.
@@ -101,6 +111,18 @@ impl ConnectionSettings {
             Self::Clickhouse(s) => Some(&s.database),
             Self::Cassandra(s) => s.keyspace.as_deref(),
             Self::Sqlite(s) => s.path.to_str(),
+        }
+    }
+
+    /// Resolve relative paths against `base`, the configuring file's directory.
+    pub fn anchor_paths(&mut self, base: &Path) {
+        match self {
+            Self::Sqlite(s) => s.anchor_paths(base),
+            Self::Datafusion(s) => s.anchor_paths(base),
+            Self::Postgres(s) => s.anchor_paths(base),
+            Self::Mysql(s) => s.anchor_paths(base),
+            Self::Clickhouse(s) => s.anchor_paths(base),
+            Self::Cassandra(s) => s.anchor_paths(base),
         }
     }
 
@@ -198,10 +220,16 @@ impl ConnectionFile {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::Config(format!("{}: {e}", path.display()))),
         };
-        let parsed: ConnectionsToml =
+        let mut parsed: ConnectionsToml =
             toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
         let path = std::path::absolute(path)
             .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+        // Paths are used, and secrets resolved, after the file's location is forgotten.
+        if let Some(dir) = path.parent() {
+            for connection in parsed.connection.values_mut() {
+                connection.anchor_paths(dir);
+            }
+        }
         Ok(Some(Self {
             path,
             connections: parsed.connection,
@@ -231,7 +259,7 @@ impl ConnectionFile {
             .map(|(name, connection)| {
                 let query_dir = connection
                     .queries
-                    .map_or_else(|| default_root.join(&name), |q| dir.join(q));
+                    .map_or_else(|| default_root.join(&name), |q| q.to_path_buf());
                 let source: Box<dyn ConnectionSource> = Box::new(ResolvedConnection {
                     settings: connection.driver,
                     query_dir,
@@ -367,6 +395,106 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.quill.toml");
         let file = ConnectionFile::load(&path).unwrap().unwrap();
         assert!(!file.connections.is_empty());
+    }
+
+    #[test]
+    fn anchors_every_path_to_the_connection_file() {
+        use quill_providers::{datafusion::ObjectStoreProvider, sqlite::SqliteDatabase};
+        use serde_secret::{SecretSource, TaggedSecret};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [connection.pg]
+            kind = "postgres"
+            host = "db"
+            database = "app"
+            user = "me"
+            password = { file = "~/pg-password" }
+            tls = { ca_cert = "certs/ca.pem", identity = { cert = "/abs/c.pem", key = "~/k.pem" } }
+            [connection.lite]
+            kind = "sqlite"
+            path = "app.db"
+            databases = ["other.db"]
+            [connection.mem]
+            kind = "sqlite"
+            path = ":memory:"
+            [connection.lake]
+            kind = "datafusion"
+            [[connection.lake.object_stores]]
+            kind = "local"
+            path = "data"
+            "#,
+        )
+        .unwrap();
+        let file = ConnectionFile::load(&path).unwrap().unwrap();
+        let home = std::env::home_dir().unwrap();
+        let driver = |name: &str| &file.connections[name].driver;
+
+        let ConnectionSettings::Postgres(pg) = driver("pg") else {
+            panic!("expected postgres");
+        };
+        // serde-secret expands `~` itself when the secret is resolved.
+        assert!(matches!(
+            &pg.password,
+            Some(SecretSource::Tagged(TaggedSecret::File(p))) if p == Path::new("~/pg-password")
+        ));
+        let tls = pg.tls.as_ref().unwrap();
+        let identity = tls.identity.as_ref().unwrap();
+        assert_eq!(
+            &**tls.ca_cert.as_ref().unwrap(),
+            dir.path().join("certs/ca.pem")
+        );
+        assert_eq!(&*identity.cert, Path::new("/abs/c.pem"));
+        assert_eq!(&*identity.key, home.join("k.pem"));
+
+        let ConnectionSettings::Sqlite(lite) = driver("lite") else {
+            panic!("expected sqlite");
+        };
+        assert!(matches!(&lite.path, SqliteDatabase::File(p) if **p == dir.path().join("app.db")));
+        assert_eq!(&*lite.databases[0], dir.path().join("other.db"));
+        let ConnectionSettings::Sqlite(mem) = driver("mem") else {
+            panic!("expected sqlite");
+        };
+        assert_eq!(mem.path, SqliteDatabase::Memory);
+
+        let ConnectionSettings::Datafusion(lake) = driver("lake") else {
+            panic!("expected datafusion");
+        };
+        assert!(matches!(
+            &lake.object_stores[0].provider,
+            ObjectStoreProvider::Local { path } if **path == dir.path().join("data")
+        ));
+    }
+
+    #[test]
+    fn defers_secrets_and_anchors_files_to_the_connection_file() {
+        use serde_secret::{ExposeSecret, SecretSource, TaggedSecret};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pg-password"), "hunter2\n").unwrap();
+        let path = dir.path().join("connections.toml");
+        std::fs::write(
+            &path,
+            "[connection.pg]\nkind = \"postgres\"\nhost = \"db\"\ndatabase = \"app\"\n\
+             user = \"me\"\npassword = { file = \"pg-password\" }\n\
+             [connection.ch]\nkind = \"clickhouse\"\nhost = \"db\"\ndatabase = \"app\"\n\
+             user = \"me\"\npassword = { env = \"QUILL_TEST_UNSET_SECRET\" }\n",
+        )
+        .unwrap();
+        // An unresolvable source does not fail loading; it fails only on connect.
+        let file = ConnectionFile::load(&path).unwrap().unwrap();
+        let ConnectionSettings::Postgres(pg) = &file.connections["pg"].driver else {
+            panic!("expected postgres");
+        };
+        let password = pg.password.clone().unwrap();
+        assert!(matches!(
+            &password,
+            SecretSource::Tagged(TaggedSecret::File(p)) if *p == dir.path().join("pg-password")
+        ));
+        assert_eq!(password.resolve().unwrap().expose_secret(), "hunter2");
     }
 
     #[test]

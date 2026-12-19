@@ -11,9 +11,10 @@ use quill_providers::ConnectionPool;
 
 pub fn tls() -> Option<quill_providers::settings::TlsSettings> {
     std::env::var_os("QUILL_TEST_TLS").map(|_| quill_providers::settings::TlsSettings {
-        ca_cert: Some(
+        ca_cert: quill_core::path::ConfigPath::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docker/tls/certs/ca.pem"),
-        ),
+        )
+        .ok(),
         identity: None,
     })
 }

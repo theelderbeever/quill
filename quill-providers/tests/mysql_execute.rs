@@ -7,6 +7,7 @@ use execution::{
 };
 use quill_core::query::*;
 use quill_providers::{Connect, mysql::*};
+use serde_secret::SecretSource;
 
 async fn pool() -> quill_core::error::Result<MysqlConnectionPool> {
     MysqlConnectionPool::connect(&MysqlSettings {
@@ -14,7 +15,7 @@ async fn pool() -> quill_core::error::Result<MysqlConnectionPool> {
         port: 3306,
         database: "quill_test".into(),
         user: "quill".into(),
-        password: Some("password".into()),
+        password: Some(SecretSource::Literal("password".into())),
         tls: tls(),
         params: Default::default(),
     })

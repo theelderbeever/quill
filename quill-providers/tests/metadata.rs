@@ -9,12 +9,14 @@ use quill_providers::{
     mysql::{MysqlConnectionPool, MysqlSettings},
     postgres::{PostgresConnectionPool, PostgresSettings},
 };
+use serde_secret::SecretSource;
 
 fn tls() -> Option<quill_providers::settings::TlsSettings> {
     std::env::var_os("QUILL_TEST_TLS").map(|_| quill_providers::settings::TlsSettings {
-        ca_cert: Some(
+        ca_cert: quill_core::path::ConfigPath::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docker/tls/certs/ca.pem"),
-        ),
+        )
+        .ok(),
         identity: None,
     })
 }
@@ -71,7 +73,7 @@ async fn postgres_metadata() -> std::result::Result<(), Box<dyn std::error::Erro
         port: 5432,
         database: "quill_test".into(),
         user: "quill".into(),
-        password: Some("password".into()),
+        password: Some(SecretSource::Literal("password".into())),
         tls: None,
         params: Default::default(),
     })
@@ -97,7 +99,7 @@ async fn mysql_metadata() -> std::result::Result<(), Box<dyn std::error::Error>>
         port: 3306,
         database: "quill_test".into(),
         user: "quill".into(),
-        password: Some("password".into()),
+        password: Some(SecretSource::Literal("password".into())),
         tls: tls(),
         params: Default::default(),
     })
@@ -126,7 +128,7 @@ async fn clickhouse_metadata() -> std::result::Result<(), Box<dyn std::error::Er
         .into(),
         database: "default".into(),
         user: Some("quill".into()),
-        password: Some("password".into()),
+        password: Some(SecretSource::Literal("password".into())),
         tls: tls(),
         params: Default::default(),
     })

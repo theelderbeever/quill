@@ -5,7 +5,7 @@ mod settings;
 mod tsv;
 pub use settings::ClickhouseSettings;
 
-use crate::settings::SettingsError;
+use crate::settings::{SettingsError, resolve_optional_secret};
 use quill_core::{
     error::{BoxError, Error, Result},
     metadata::{
@@ -14,7 +14,7 @@ use quill_core::{
     },
     query::{ParameterSpec, QueryExecution, QueryId, QueryRequest, ServerMetrics},
 };
-use secrecy::ExposeSecret;
+use serde_secret::ExposeSecret;
 
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
@@ -103,8 +103,9 @@ impl ClickhouseSettings {
             }
             if let Some(identity) = &tls.identity {
                 let cert = tokio::fs::read(&identity.cert).await?;
-                let key =
-                    secrecy::SecretString::from(tokio::fs::read_to_string(&identity.key).await?);
+                let key = serde_secret::SecretString::from(
+                    tokio::fs::read_to_string(&identity.key).await?,
+                );
                 builder.identity(native_tls::Identity::from_pkcs8(
                     &cert,
                     key.expose_secret().as_bytes(),
@@ -127,7 +128,7 @@ impl ClickhouseSettings {
         if let Some(user) = &self.user {
             client = client.with_user(user);
         }
-        if let Some(password) = &self.password {
+        if let Some(password) = resolve_optional_secret(self.password.as_ref()).await? {
             client = client.with_password(password.expose_secret());
         }
         for (key, value) in &self.params {

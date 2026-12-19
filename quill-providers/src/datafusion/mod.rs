@@ -241,7 +241,7 @@ impl crate::Connect for DatafusionConnectionPool {
             let inner = SessionContext::new();
             let mut authorities = std::collections::BTreeSet::new();
             for config in &settings.object_stores {
-                let (url, store) = config.build()?;
+                let (url, store) = config.build().await?;
                 let authority = url[..url::Position::BeforePath].to_owned();
                 if url.scheme() != "file" && !authorities.insert(authority.clone()) {
                     return Err(SettingsError::DuplicateObjectStore(authority).into());
@@ -322,7 +322,7 @@ mod tests {
         let mut settings = DatafusionSettings {
             object_stores: vec![ObjectStoreSettings {
                 provider: ObjectStoreProvider::Local {
-                    path: root.path().to_owned(),
+                    path: quill_core::path::ConfigPath::new(root.path())?,
                 },
                 options: Default::default(),
                 tables: vec![

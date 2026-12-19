@@ -1,10 +1,10 @@
 //! Native SQLite through sqlx.
 mod settings;
-pub use settings::SqliteSettings;
+pub use settings::{SqliteDatabase, SqliteSettings};
 
 use crate::settings::SettingsError;
 use quill_core::error::BoxError;
-use std::{path::Path, str::FromStr, sync::Arc};
+use std::{str::FromStr, sync::Arc};
 
 use quill_core::{
     error::{Error, Result},
@@ -32,9 +32,6 @@ use crate::{
 /// SQLite has one connection-local catalog.
 const CATALOG: &str = "sqlite";
 
-/// SQLite's name for a private in-memory database.
-const MEMORY: &str = ":memory:";
-
 /// Native SQLite connection pool.
 pub struct SqliteConnectionPool {
     inner: SqlitePool,
@@ -60,10 +57,11 @@ impl SqliteSettings {
         self.databases
             .iter()
             .map(|path| {
-                let stem = Path::new(path)
+                let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .ok_or_else(|| SettingsError::NoFileName(path.clone()))?;
+                    .ok_or_else(|| SettingsError::NoFileName(path.display().to_string()))?;
+                let path = path.to_str().ok_or(SettingsError::NonUtf8Path)?;
                 Ok(format!(
                     "ATTACH DATABASE {} AS {}",
                     literal(path),
@@ -77,12 +75,10 @@ impl SqliteSettings {
         if !self.params.is_empty() {
             return Err(SettingsError::UnsupportedParams("SQLite").into());
         }
-        let path = self.path.to_str().ok_or(SettingsError::NonUtf8Path)?;
-        let memory = path == MEMORY;
-        let options = if memory {
-            SqliteConnectOptions::from_str("sqlite::memory:")?
-        } else {
-            SqliteConnectOptions::new().filename(path)
+        let memory = self.path == SqliteDatabase::Memory;
+        let options = match &self.path {
+            SqliteDatabase::Memory => SqliteConnectOptions::from_str("sqlite::memory:")?,
+            SqliteDatabase::File(path) => SqliteConnectOptions::new().filename(path),
         }
         .busy_timeout(self.busy_timeout())
         .disable_statement_logging();

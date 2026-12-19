@@ -2,7 +2,7 @@
 mod settings;
 pub use settings::CassandraSettings;
 
-use crate::settings::SettingsError;
+use crate::settings::{SettingsError, resolve_secret};
 use quill_core::error::BoxError;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -21,7 +21,7 @@ use scylla::{
     frame::response::result::{CollectionType, ColumnType},
     value::{CqlValue, Row as CqlRow},
 };
-use secrecy::ExposeSecret;
+use serde_secret::ExposeSecret;
 
 use crate::{
     Capabilities, ConnectionPool, PoolFuture,
@@ -66,7 +66,10 @@ impl CassandraSettings {
             builder = builder.default_execution_profile_handle(profile.into_handle());
         }
         match (&self.user, &self.password) {
-            (Some(user), Some(password)) => builder = builder.user(user, password.expose_secret()),
+            (Some(user), Some(password)) => {
+                let password = resolve_secret(password).await?;
+                builder = builder.user(user, password.expose_secret());
+            }
             (None, None) => {}
             _ => return Err(SettingsError::IncompleteCredentials.into()),
         }

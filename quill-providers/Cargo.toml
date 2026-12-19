@@ -9,7 +9,6 @@ bigdecimal = "0.4"
 chrono.workspace = true
 futures.workspace = true
 quill-core = { workspace = true }
-secrecy = { workspace = true }
 sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
@@ -37,6 +36,7 @@ scylla = {
   ]
 }
 serde.workspace = true
+serde-secret.workspace = true
 tokio-native-tls = "0.3"
 url = { workspace = true }
 

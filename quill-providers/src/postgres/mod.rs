@@ -5,14 +5,14 @@ mod settings;
 pub use settings::{PostgresSettings, SslMode};
 
 use quill_core::{
-    error::{Error, Result},
+    error::{BoxError, Error, Result},
     metadata::{
         CatalogRef, ColumnMetadata, IndexKey, IndexKeySource, IndexMetadata, IndexOrdering,
         SchemaRef, TableMetadata, TableRef,
     },
     query::{ParameterKey, ParameterSpec, QueryExecution, QueryId, QueryRequest},
 };
-use secrecy::ExposeSecret;
+use serde_secret::{ExposeSecret, SecretString};
 use sqlx::{
     AssertSqlSafe, ConnectOptions, Either, Executor, PgPool, SqlSafeStr, Statement as _,
     TypeInfo as _,
@@ -23,6 +23,7 @@ use crate::{
     Capabilities, ConnectionPool, PoolFuture,
     execution::{self, Emitter},
     param::Param,
+    settings::resolve_optional_secret,
     sql::{self, query_error},
 };
 use decode::PgDecoder;
@@ -49,7 +50,7 @@ impl SslMode {
 }
 
 impl PostgresSettings {
-    fn options(&self) -> PgConnectOptions {
+    fn options(&self, password: Option<&SecretString>) -> PgConnectOptions {
         let mut options = PgConnectOptions::new()
             .host(&self.host)
             .port(self.port)
@@ -58,7 +59,7 @@ impl PostgresSettings {
             .ssl_mode(self.sslmode.native())
             .options(self.params.iter())
             .disable_statement_logging();
-        if let Some(password) = &self.password {
+        if let Some(password) = password {
             options = options.password(password.expose_secret());
         }
         if let Some(tls) = &self.tls {
@@ -79,13 +80,15 @@ impl crate::Connect for PostgresConnectionPool {
     type Settings = PostgresSettings;
 
     async fn connect(settings: &Self::Settings) -> Result<Self> {
-        let inner = PgPool::connect_with(settings.options())
-            .await
-            .map_err(|source| Error::DriverConnect {
-                connection: "postgres".into(),
-                source: source.into(),
-            })?;
-        Ok(Self { inner })
+        let connect = async {
+            let password = resolve_optional_secret(settings.password.as_ref()).await?;
+            let inner = PgPool::connect_with(settings.options(password.as_ref())).await?;
+            Ok::<_, BoxError>(Self { inner })
+        };
+        connect.await.map_err(|source| Error::DriverConnect {
+            connection: "postgres".into(),
+            source,
+        })
     }
 }
 
@@ -382,7 +385,7 @@ mod tests {
         let settings: PostgresSettings = toml::from_str(CONNECTION).unwrap();
         assert_eq!(settings.sslmode, SslMode::Require);
         assert!(matches!(
-            settings.options().get_ssl_mode(),
+            settings.options(None).get_ssl_mode(),
             PgSslMode::Require
         ));
     }
