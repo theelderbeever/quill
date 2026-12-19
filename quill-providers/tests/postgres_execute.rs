@@ -14,7 +14,7 @@ async fn pool() -> quill_core::error::Result<PostgresConnectionPool> {
         sslmode: quill_providers::postgres::SslMode::Disable,
         host: "localhost".into(),
         port: 5432,
-        database: "quilt_test".into(),
+        database: "quill_test".into(),
         user: "quill".into(),
         password: Some("password".into()),
         tls: None,

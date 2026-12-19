@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_USER: quill
       POSTGRES_PASSWORD: password
-      POSTGRES_DB: quilt_test
+      POSTGRES_DB: quill_test
     ports:
       - 5432:5432
     volumes:
@@ -23,7 +23,7 @@ services:
       MYSQL_ROOT_PASSWORD: password
       MYSQL_USER: quill
       MYSQL_PASSWORD: password
-      MYSQL_DATABASE: quilt_test
+      MYSQL_DATABASE: quill_test
     ports:
       - 3306:3306
 
@@ -32,7 +32,7 @@ services:
     environment:
       CLICKHOUSE_USER: quill
       CLICKHOUSE_PASSWORD: password
-      CLICKHOUSE_DB: quilt_test
+      CLICKHOUSE_DB: quill_test
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
       - 8123:8123

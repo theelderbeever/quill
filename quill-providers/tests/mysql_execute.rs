@@ -12,7 +12,7 @@ async fn pool() -> quill_core::error::Result<MysqlConnectionPool> {
     MysqlConnectionPool::connect(&MysqlSettings {
         host: "localhost".into(),
         port: 3306,
-        database: "quilt_test".into(),
+        database: "quill_test".into(),
         user: "quill".into(),
         password: Some("password".into()),
         tls: tls(),

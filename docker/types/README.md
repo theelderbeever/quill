@@ -7,8 +7,8 @@ just seed-types
 ```
 
 This explicitly replaces fixture data only. PostgreSQL's `type_coverage` schema
-and ClickHouse's `quilt_test.type_coverage` table are dropped and recreated;
-MySQL's `quilt_test.type_coverage` and Scylla's `type_coverage` tables are emptied.
+and ClickHouse's `quill_test.type_coverage` table are dropped and recreated;
+MySQL's `quill_test.type_coverage` and Scylla's `type_coverage` tables are emptied.
 The existing people dataset is unaffected. No generated data or LFS is needed.
 The runner detects the mounted Scylla development TLS certificate.
 
@@ -19,7 +19,7 @@ supported types. Each includes an integer `id` for projection checks:
 -- PostgreSQL and Scylla
 SELECT id FROM type_coverage.all_types;
 -- MySQL and ClickHouse
-SELECT id FROM quilt_test.type_coverage;
+SELECT id FROM quill_test.type_coverage;
 ```
 
 Compare these projections with individual type columns or `SELECT *`. A fixture
